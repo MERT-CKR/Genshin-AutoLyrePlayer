@@ -1,6 +1,6 @@
 # 🎵 Genshin Auto Instrument Player (MIDI & Sheet Auto-Player)
 
-Play music automatically in **Genshin Impact** using sheet files or MIDI files! A lightweight, open-source **Genshin auto instrument player** and **MIDI player** supporting the **Windsong Lyre**, **Floral Zither**, **Vintage Lyre**, **Ukulele**, and more.
+Play music automatically in **Genshin Impact** using sheet files or MIDI files! A lightweight, open-source **Genshin auto instrument player** and **MIDI player** supporting the **Windsong Lyre**, **Floral Zither**, **Vintage Lyre**, **HarmonicKey**, and more.
 
 <p align="center">
   <img src="assets/Auto_instrument_player.gif" alt="Genshin Auto Lyre and MIDI Player Demo" width="1000"/>
@@ -11,7 +11,7 @@ Play music automatically in **Genshin Impact** using sheet files or MIDI files! 
 ## ✨ Features
 
 - 🎹 **21-Key Genshin Instrument Interface** – Built-in virtual keyboard for practicing and previewing songs locally
-- 🎵 **Multi-Instrument Support** – Works seamlessly with Windsong Lyre, Vintage Lyre, Floral Zither, Old Zither, Ukulele, Lingering Euphonia, Leaping Spirit Piano, and Drums
+- 🎵 **Multi-Instrument Support** – Works with Windsong Lyre, Vintage Lyre, Floral Zither, Old Zither, Leaping Spirit Piano, HarmonicKey, and Drums. Ukulele and Lingering Euphonia are also available but marked as *unstable*
 - 🎼 **Advanced MIDI Import** – Import `.mid` / `.midi` files with multi-channel selection, auto-transpose, and **Smart-snap sharps** (automatically maps black keys to the best neighboring white key)
 - 📂 **Sheet Library Management** – Easily organize, rename, and play custom music sheets
 - 🎮 **Safe In-Game Playback** – Automatically pauses when Genshin Impact loses focus and merges rapid events (<15 ms) into clean chords without dropping notes
@@ -69,7 +69,7 @@ python main.py
 
 ## 🎮 How to Use
 
-1. **Select Instrument** – Choose your in-game instrument (Lyre, Zither, Ukulele, Piano, etc.) from the dropdown  
+1. **Select Instrument** – Choose your in-game instrument (Lyre, Zither, HarmonicKey, Piano, etc.) from the dropdown  
 2. **Add Sheet or MIDI** – Click **Add Sheet** or **Import MIDI**  
 3. **Select Music** – Click on a song from your library  
 4. **Play** – Choose **Play Here** to preview locally or **Play at Game** for automatic in-game performance
@@ -114,7 +114,7 @@ You can compose, edit, or download songs there and play them directly in Genshin
 ## 🎵 Where to Find Ready-Made Sheet Music
 
 - **Discord Community:** [Sky & Genshin Music Nightly](https://discord.gg/Arsf65YYHq)  
-- **Small Sheet Library:** [Genshin Music Nightly](https://sky-music.herokuapp.com/songLibrary.html))  
+- **Small Sheet Library:** [Sky Music Library](https://sky-music.herokuapp.com/songLibrary.html) (Sky sheets are supported too)  
 - **MIDI Files:** Search Google for your favorite song followed by `.mid` or `.midi` (e.g., `Alan Walker Alone .mid`) and import it directly
 
 ---
@@ -139,7 +139,7 @@ Use **Add Sheet** or **Import MIDI**. Supported file extensions:
 
 ## 🔗 Related Projects
 
-- Looking for an auto-player for *Sky: Children of the Light*? Check out [**Sky-Instrument-Player**](https://github.com).
+- Looking for an auto-player for *Sky: Children of the Light*? Check out my other projects on [**GitHub**](https://github.com/MERT-CKR).
 
 ---
 
@@ -158,5 +158,5 @@ Licensed under the **Apache License 2.0**.
 
 ## 💬 Feedback & Support
 
-- **🐛 Report a Bug or Request a Feature:** Open an issue in the [GitHub Issues](https://github.com) tab.  
+- **🐛 Report a Bug or Request a Feature:** Open an issue in the [GitHub Issues](https://github.com/MERT-CKR/Genshin-AutoLyrePlayer/issues) tab.  
 - **💬 Ask the Developer on Discord:** For faster feedback or direct support, reach out on Discord: **`luvica0`**
