@@ -49,7 +49,7 @@ Because this auto-player simulates keyboard presses, some heuristic antivirus sc
 2. Clone this repository:
 
 ```bash
-git clone https://github.com
+git clone https://github.com/MERT-CKR/Genshin-AutoLyrePlayer.git
 cd Genshin-AutoLyrePlayer
 ```
 
