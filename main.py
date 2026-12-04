@@ -1,7 +1,11 @@
 from settings_dialog import (SettingsDialog, GITHUB_REPO_URL, fetch_remote_version,
-                             is_newer_version, load_bundled_info)
+                             is_newer_version, load_bundled_info, get_cat_settings)
+from bongo_widget import BongoCat
 from midi_import import MidiImportDialog, MIDI_EXTENSIONS, load_midi
 from theme import *
+from logger import log, setup_logging, log_system_info, describe_active_layout
+from window_utils import get_foreground_info
+
 
 import tkinter as tk
 import tkinter.font as tkfont
@@ -12,18 +16,23 @@ import time
 import sys
 import ctypes
 import queue
+import unicodedata
 import json
 import threading
 import pyautogui
 import traceback
 import webbrowser
 import pygetwindow as gw
+from bongo_widget import BongoCat
+
+setup_logging()
 
 try:
     pygame.mixer.init()
     pygame.mixer.set_num_channels(64)
+    log.info("Audio initialised: %s", pygame.mixer.get_init())
 except Exception:
-    print("Audio init failed")
+    log.exception("Audio init failed")
 
 pyautogui.PAUSE = 0
 pyautogui.FAILSAFE = False
@@ -108,6 +117,42 @@ def display_name(file_name):
     return base if extension.lower() in SHEET_EXTENSIONS else file_name
 
 
+# Combined English + Turkish alphabet. I / İ / ı / i share one slot (English "I..." songs and Turkish ones mix).
+TURKISH_ORDER = "abcçdefgğhijklmnoöpqrsştuüvwxyz"
+LETTER_RANK = {letter: rank for rank, letter in enumerate(TURKISH_ORDER)}
+
+
+def _base_letter(char):
+    """Lowercase letter of a character in the combined alphabet, or '' if it is not a letter."""
+    if char in "Iıİi":
+        return "i"
+    low = char.lower()
+    if low in LETTER_RANK:
+        return low
+    base = unicodedata.normalize("NFD", low)[:1]      # é -> e, ü stays ü (it is in the alphabet)
+    return base if base in LETTER_RANK else ""
+
+
+def sort_key(name):
+    """Alphabetical sort key: symbols and digits first, then letters in Turkish order (C, Ç, D ...)."""
+    text = display_name(name)
+    key = []
+    for char in text:
+        letter = _base_letter(char)
+        key.append((1, LETTER_RANK[letter]) if letter else (0, ord(char)))
+    return key, text
+
+
+def first_letter(name):
+    """Index letter of a song: 'A'..'Z' (with Ç Ğ Ö Ş Ü), or '#' for digits, emoji and other scripts."""
+    for char in display_name(name):
+        if not char.isalnum():
+            continue
+        letter = _base_letter(char)
+        return letter.upper() if letter else "#"
+    return "#"
+
+
 def merge_close_events(events):
     """events: {time_ms: [keys]} -> same shape, but events closer than MIN_EVENT_GAP_MS
     are merged into a single chord (no note is dropped)."""
@@ -173,37 +218,7 @@ def check_admin():
     except:
         return False
 
-def _proceed(win):
-    win.destroy()
-    params = " ".join([f'"{arg}"' for arg in sys.argv])
-    ctypes.windll.shell32.ShellExecuteW(
-        None, "runas", sys.executable, params, None, 1
-    )
-    sys.exit()
 
-def request_admin_and_restart():
-    ctk.set_appearance_mode(APPEARANCE_MODE)
-    win = ctk.CTk()
-    win.title("Administrator Required")
-    width, height = 420, 200
-    pos_x = (win.winfo_screenwidth() - width) // 2
-    pos_y = (win.winfo_screenheight() - height) // 2
-    win.geometry(f"{width}x{height}+{pos_x}+{pos_y}")
-    win.resizable(False, False)
-    win.configure(fg_color=SIDEBAR)
-    ctk.CTkLabel(win, text="Administrator Privileges Required",
-                 font=ctk.CTkFont("Segoe UI", 15, "bold"), text_color=TEXT).pack(pady=(28, 8))
-    ctk.CTkLabel(win,
-                 text="Genshin Impact runs as Administrator.\n"
-                      "To send inputs to the game, this app also needs\n"
-                      "Administrator privileges. Click Proceed to restart.",
-                 font=ctk.CTkFont("Segoe UI", 12), text_color=MUTED, justify="center").pack(pady=(0, 18))
-    ctk.CTkButton(win, text="Proceed", width=220, height=38,
-                  fg_color=ACCENT, hover_color=ACCENT_HOVER, text_color=ON_ACCENT,
-                  font=ctk.CTkFont("Segoe UI", 13, "bold"),
-                  command=lambda: _proceed(win)).pack()
-    win.mainloop()
-    sys.exit()
 
 
 # ================= HELPERS =================
@@ -235,7 +250,13 @@ def rounded_square_points(cx, cy, half, radius):
 
 
 class KeyPad(tk.Canvas):
-    CELL = HOLDER_SIZE + 12
+    CELL_X = HOLDER_SIZE + 12
+    CELL_Y = 90
+    SIDE = 12                # space between the canvas edge and the first key column
+    BOX_PAD = 8
+    CAT_AREA = 150           # top of the key box when the cat is shown
+    NO_CAT_AREA = 0          # top of the key box when the cat is off
+
     DURATION = 0.28          # seconds
     FRAME_MS = 16
     CORNER = 26              # corner radius, bigger = rounder
@@ -244,13 +265,19 @@ class KeyPad(tk.Canvas):
     ACTIVE_RGB = hex_to_rgb(ACCENT_SOFT)
     BORDER_BASE_RGB = hex_to_rgb(BORDER)
     BORDER_ACTIVE_RGB = hex_to_rgb(ACCENT)
-    BG_RGB = hex_to_rgb(BG)
+    BG_RGB = hex_to_rgb(BG)             # the pulse ring fades into the background
 
-    def __init__(self, parent, on_press):
+    def __init__(self, parent, on_press, cat=None):
+        """cat: None (no cat) or {"position": "center" | "right", "arm": "thick" | "thin"}"""
         cols, rows = len(KEY_LAYOUT[0]), len(KEY_LAYOUT)
-        super().__init__(parent, width=cols * self.CELL, height=rows * self.CELL,
+        width = cols * self.CELL_X + 2 * self.SIDE
+        box_top = self.CAT_AREA if cat else self.NO_CAT_AREA
+        keys_top = box_top + self.BOX_PAD
+        box_bottom = keys_top + rows * self.CELL_Y + 4
+        super().__init__(parent, width=width, height=box_bottom + 6,
                          bg=BG, highlightthickness=0, bd=0)
         self.on_press = on_press
+        self.alive = True
         self.items = {}      # key -> (shape, ring, text, cx, cy)
         self.pulses = {}     # key -> start time
         self.loop_running = False
@@ -258,31 +285,57 @@ class KeyPad(tk.Canvas):
         self.rest_border = mix_color(self.BORDER_BASE_RGB, self.BORDER_BASE_RGB, 0)
         half = BUTTON_SIZE / 2
 
+        centers = {}
         for r, row in enumerate(KEY_LAYOUT):
             for c, key in enumerate(row):
-                cx = c * self.CELL + self.CELL / 2
-                cy = r * self.CELL + self.CELL / 2
-                ring = self.create_polygon(rounded_square_points(cx, cy, half, self.CORNER),
-                                           smooth=True, fill="", outline=BG, width=2,
-                                           state="hidden")
-                shape = self.create_polygon(rounded_square_points(cx, cy, half, self.CORNER),
-                                            smooth=True, fill=self.rest_fill,
-                                            outline=self.rest_border, width=self.BORDER_WIDTH)
-                text = self.create_text(cx, cy, text=key.upper(), fill=TEXT,
-                                        font=("Segoe UI", 18, "bold"))
-                self.items[key] = (shape, ring, text, cx, cy)
-                for item in (shape, text):
-                    self.tag_bind(item, "<Button-1>", lambda e, k=key: self.on_press(k))
+                centers[key] = (self.SIDE + c * self.CELL_X + self.CELL_X / 2,
+                                keys_top + r * self.CELL_Y + self.CELL_Y / 2)
+
+        self.cat = None
+        if cat:
+            cat_x = width / 2 if cat["position"] != "right" else width - 8 - BongoCat.WIDTH / 2
+            self.cat = BongoCat(self, cat_x, box_top, centers, cat["arm"])
+            self.cat.create_body()                 # first: the box below hides the lower body
+
+        if cat:
+            self.create_rectangle(0, box_top, width, box_bottom + 6, fill=BG, outline="")   # hides the lower body
+            self.create_line(self.SIDE, box_top, width - self.SIDE, box_top, fill=BORDER, width=2)
+
+        for key, (cx, cy) in centers.items():
+            ring = self.create_polygon(rounded_square_points(cx, cy, half, self.CORNER),
+                                       smooth=True, fill="", outline=BG, width=2,
+                                       state="hidden")
+            shape = self.create_polygon(rounded_square_points(cx, cy, half, self.CORNER),
+                                        smooth=True, fill=self.rest_fill,
+                                        outline=self.rest_border, width=self.BORDER_WIDTH)
+            text = self.create_text(cx, cy, text=key.upper(), fill=TEXT,
+                                    font=("Segoe UI", 18, "bold"))
+            self.items[key] = (shape, ring, text, cx, cy)
+            for item in (shape, text):
+                self.tag_bind(item, "<Button-1>", lambda e, k=key: self.on_press(k))
+
+        if self.cat:
+            self.cat.create_arms()                 # last: arms and paws are on top of the keys
+
+    def destroy(self):
+        self.alive = False
+        if self.cat:
+            self.cat.alive = False
+        super().destroy()
 
     def pulse(self, key):
         if key not in self.items:
             return
+        if self.cat:
+            self.cat.trigger(key)
         self.pulses[key] = time.perf_counter()
         if not self.loop_running:
             self.loop_running = True
             self._tick()
 
     def _tick(self):
+        if not self.alive:
+            return
         now = time.perf_counter()
         finished = []
         for key, start in self.pulses.items():
@@ -331,12 +384,16 @@ def rounded_rect_points(x1, y1, x2, y2, radius):
 
 
 class MusicList(tk.Frame):
-    """Virtualized song list: draws only the visible rows on one canvas,
-    so scrolling never tears or lags, however many songs there are."""
+    """Virtualized song list: draws only the visible rows on one canvas, so scrolling never tears
+    or lags. The A-Z strip on the right replaces the scrollbar: it lists only the letters that
+    really exist, highlights the current one and jumps when clicked or dragged."""
     ROW_HEIGHT = 40
     ROW_GAP = 3
     PADDING = 4
     SCROLL_STEP = 1.2        # rows per mouse wheel notch
+    INDEX_WIDTH = 24
+    INDEX_MIN_ITEMS = 10     # fewer songs than this: the strip is hidden (mouse wheel still works)
+    INDEX_MAX_STEP = 26      # max height of one letter; use 999 to spread the letters over the full height
 
     def __init__(self, parent, on_select):
         super().__init__(parent, bg=SIDEBAR, highlightthickness=0, bd=0)
@@ -347,23 +404,45 @@ class MusicList(tk.Frame):
         self.selected = None
         self.hover = None
         self.offset = 0.0
-        self.font = tkfont.Font(family="Segoe UI", size=10)
+        self.row_letters = []       # index letter of every row
+        self.letters = []           # letters that exist, in list order
+        self.letter_first = {}      # letter -> index of its first row
+        self.bubble = None          # letter currently shown in the bubble (None = bubble hidden)
+        self.index_visible = False
+        self.index_items = {}       # letter -> canvas item id in the strip
+        self.shown_active = None    # letter currently highlighted in the strip
+
+        self.font = tkfont.Font(family="Segoe UI Semibold", size=11)
+        self.font_selected = tkfont.Font(family="Segoe UI", size=11, weight="bold")
+        self.index_font = tkfont.Font(family="Segoe UI Semibold", size=9)
+        self.index_font_small = tkfont.Font(family="Segoe UI Semibold", size=8)
+        self.index_font_active = tkfont.Font(family="Segoe UI", size=10, weight="bold")
+        self.index_font_current = self.index_font
+        self.bubble_font = tkfont.Font(family="Segoe UI", size=20, weight="bold")
 
         self.canvas = tk.Canvas(self, bg=SIDEBAR, highlightthickness=0, bd=0)
-        self.scrollbar = ctk.CTkScrollbar(self, command=self._on_scrollbar,
-                                          fg_color="transparent",
-                                          button_color=BORDER,
-                                          button_hover_color=SUBTLE)
-        self.scrollbar.pack(side="right", fill="y", padx=(0, 2))
-        self.canvas.pack(side="left", fill="both", expand=True)
+        self.index_canvas = tk.Canvas(self, bg=SIDEBAR, width=self.INDEX_WIDTH,
+                                      highlightthickness=0, bd=0)
+        self.canvas.pack(side="left", fill="both", expand=True)   # the strip is packed on demand
 
-        self.canvas.bind("<Configure>", lambda e: self._redraw())
+        # the bubble is created once and only moved / re-texted / shown / hidden afterwards
+        self.bubble_shape = self.canvas.create_polygon(
+            rounded_rect_points(0, 0, 56, 56, 14), smooth=True, fill=ACCENT, outline="", state="hidden")
+        self.bubble_text = self.canvas.create_text(
+            0, 0, text="", fill=ON_ACCENT, font=self.bubble_font, state="hidden")
+
+        self.canvas.bind("<Configure>", self._on_canvas_configure)
         self.canvas.bind("<Motion>", self._on_motion)
-        self.canvas.bind("<Leave>", self._on_leave)
         self.canvas.bind("<Button-1>", self._on_click)
-        self.canvas.bind("<Enter>", lambda e: self.canvas.bind_all("<MouseWheel>", self._on_wheel))
-        self.scrollbar.bind("<Enter>", lambda e: self.canvas.bind_all("<MouseWheel>", self._on_wheel))
-        self.canvas.bind("<Leave>", self._on_leave, add="+")
+        self.canvas.bind_all("<MouseWheel>", self._on_wheel, add="+")   # add="+": never replace CustomTkinter's own wheel handlers
+        self.canvas.bind("<Leave>", self._on_leave)
+
+        self.index_canvas.bind("<Configure>", lambda e: self._layout_index())
+        self.index_canvas.bind("<Button-1>", self._on_index_drag)
+        self.index_canvas.bind("<B1-Motion>", self._on_index_drag)
+        self.index_canvas.bind("<ButtonRelease-1>", self._on_index_release)
+
+
 
     # ---------- public ----------
 
@@ -374,6 +453,16 @@ class MusicList(tk.Frame):
         self.selected = None
         self.hover = None
         self.offset = 0.0
+        self._hide_bubble()
+        self.row_letters = [first_letter(name) for name in self.names]
+        self.letters = []
+        self.letter_first = {}
+        for index, letter in enumerate(self.row_letters):
+            if letter not in self.letter_first:
+                self.letter_first[letter] = index
+                self.letters.append(letter)
+        self._update_index_visibility()
+        self._layout_index()
         self._redraw()
 
     def select(self, name):
@@ -395,26 +484,119 @@ class MusicList(tk.Frame):
         index = int(position // self.ROW_HEIGHT)
         return index if 0 <= index < len(self.names) else None
 
-    def _fit(self, text, max_width):
-        if self.font.measure(text) <= max_width:
+    def _fit(self, text, max_width, font):
+        if font.measure(text) <= max_width:
             return text
-        while text and self.font.measure(text + "…") > max_width:
+        while text and font.measure(text + "…") > max_width:
             text = text[:-1]
         return text + "…"
 
+    # ---------- bubble (never recreated) ----------
+
+    def _place_bubble(self):
+        width, height = self.canvas.winfo_width(), self.canvas.winfo_height()
+        center_x, center_y = width - 56, height / 2
+        self.canvas.coords(self.bubble_shape, *rounded_rect_points(
+            center_x - 28, center_y - 28, center_x + 28, center_y + 28, 14))
+        self.canvas.coords(self.bubble_text, center_x, center_y)
+
+    def _show_bubble(self, letter):
+        if self.bubble is None:
+            self.canvas.itemconfigure(self.bubble_shape, state="normal")
+            self.canvas.itemconfigure(self.bubble_text, state="normal")
+        if letter != self.bubble:
+            self.canvas.itemconfigure(self.bubble_text, text=letter)
+        self.bubble = letter
+
+    def _hide_bubble(self):
+        if self.bubble is not None:
+            self.canvas.itemconfigure(self.bubble_shape, state="hidden")
+            self.canvas.itemconfigure(self.bubble_text, state="hidden")
+            self.bubble = None
+
+    # ---------- letter strip ----------
+
+    def _update_index_visibility(self):
+        show = len(self.names) >= self.INDEX_MIN_ITEMS and len(self.letters) > 1
+        if show and not self.index_visible:
+            self.index_canvas.pack(side="right", fill="y", padx=(0, 4), before=self.canvas)
+        elif not show and self.index_visible:
+            self.index_canvas.pack_forget()
+        self.index_visible = show
+
+    def _index_geometry(self):
+        """(top, step): where the first letter starts and how tall one letter is."""
+        height = self.index_canvas.winfo_height()
+        step = min(self.INDEX_MAX_STEP, height / max(len(self.letters), 1))
+        top = (height - step * len(self.letters)) / 2
+        return top, step
+
+    def _layout_index(self):
+        """Builds the letters once (on new items or resize). Scrolling only recolors two letters."""
+        canvas = self.index_canvas
+        canvas.delete("all")
+        self.index_items = {}
+        self.shown_active = None
+        if not self.index_visible or not self.letters:
+            return
+        top, step = self._index_geometry()
+        self.index_font_current = self.index_font if step >= 13 else self.index_font_small
+        center_x = self.INDEX_WIDTH / 2
+        for position, letter in enumerate(self.letters):
+            y = top + step * position + step / 2
+            self.index_items[letter] = canvas.create_text(
+                center_x, y, text=letter, fill=MUTED, font=self.index_font_current)
+        self._update_active_letter()
+
+    def _active_letter(self):
+        if not self.row_letters:
+            return None
+        index = int(self.offset // self.ROW_HEIGHT)
+        return self.row_letters[max(0, min(index, len(self.row_letters) - 1))]
+
+    def _update_active_letter(self):
+        active = self._active_letter()
+        if active == self.shown_active:
+            return
+        old = self.index_items.get(self.shown_active)
+        if old:
+            self.index_canvas.itemconfigure(old, fill=MUTED, font=self.index_font_current)
+        new = self.index_items.get(active)
+        if new:
+            self.index_canvas.itemconfigure(new, fill=ACCENT, font=self.index_font_active)
+        self.shown_active = active
+
+    def _on_index_drag(self, event):
+        if not self.letters:
+            return
+        top, step = self._index_geometry()
+        position = max(0, min(len(self.letters) - 1, int((event.y - top) // step)))
+        letter = self.letters[position]
+        if letter == self.bubble:                       # still on the same letter: nothing to do
+            return
+        self.offset = self.letter_first[letter] * self.ROW_HEIGHT
+        self._show_bubble(letter)
+        self._redraw()
+
+    def _on_index_release(self, event):
+        self._hide_bubble()
+
     # ---------- drawing ----------
+
+    def _on_canvas_configure(self, event=None):
+        self._place_bubble()
+        self._redraw()
 
     def _redraw(self):
         canvas = self.canvas
-        canvas.delete("all")
+        canvas.delete("row")                            # only the rows, the bubble stays
         width, height = canvas.winfo_width(), canvas.winfo_height()
         if width <= 1:
             return
 
         if not self.names:
             canvas.create_text(width / 2, 40, text=self.empty_text, fill=self.empty_color,
-                               font=self.font)
-            self.scrollbar.set(0, 1)
+                               font=self.font, tags="row")
             return
 
         self.offset = max(0.0, min(self.offset, self._max_offset()))
@@ -433,31 +615,27 @@ class MusicList(tk.Frame):
                 fill = None
             if fill:
                 canvas.create_polygon(rounded_rect_points(4, y1, width - 4, y2, 10),
-                                      smooth=True, fill=fill, outline="")
-            canvas.create_text(14, (y1 + y2) / 2, anchor="w", fill=TEXT, font=self.font,
-                               text=self._fit(display_name(name), width - 28))
+                                      smooth=True, fill=fill, outline="", tags="row")
+            font = self.font_selected if name == self.selected else self.font
+            canvas.create_text(14, (y1 + y2) / 2, anchor="w", fill=TEXT, font=font, tags="row",
+                               text=self._fit(display_name(name), width - 28, font))
 
-        total = self._content_height()
-        if total <= height:
-            self.scrollbar.set(0, 1)
-        else:
-            self.scrollbar.set(self.offset / total, (self.offset + height) / total)
+        canvas.tag_raise(self.bubble_shape)             # new rows were drawn on top: bring the bubble back up
+        canvas.tag_raise(self.bubble_text)
+        self._update_active_letter()
 
     # ---------- events ----------
 
     def _on_wheel(self, event):
         if not self.names:
             return
+        try:                                            # react only while the pointer is over the list
+            widget = self.winfo_containing(event.x_root, event.y_root)
+        except Exception:
+            return
+        if widget not in (self.canvas, self.index_canvas):
+            return
         self.offset -= (event.delta / 120) * self.ROW_HEIGHT * self.SCROLL_STEP
-        self._redraw()
-
-    def _on_scrollbar(self, *args):
-        total = self._content_height()
-        if args[0] == "moveto":
-            self.offset = float(args[1]) * total
-        elif args[0] == "scroll":
-            step = self.ROW_HEIGHT if args[2] == "units" else self.canvas.winfo_height()
-            self.offset += int(args[1]) * step
         self._redraw()
 
     def _on_motion(self, event):
@@ -467,7 +645,6 @@ class MusicList(tk.Frame):
             self._redraw()
 
     def _on_leave(self, event):
-        self.canvas.unbind_all("<MouseWheel>")
         if self.hover is not None:
             self.hover = None
             self._redraw()
@@ -480,13 +657,14 @@ class MusicList(tk.Frame):
             self._redraw()
             self.on_select(name)
 
+
 class InstrumentPicker(ctk.CTkFrame):
     """Instrument dropdown: stable instruments first, unstable ones last with a red "(unstable)" tag."""
     ROW_HEIGHT = 40          # generous estimate, used to size the popup
 
     def __init__(self, parent, values, unstable, command=None, width=230, enabled=True):
         super().__init__(parent, width=width, height=34, corner_radius=8,
-                         fg_color=CARD, border_width=1, border_color=BORDER)
+                         fg_color=CARD, border_width=2, border_color=BORDER)
         self.pack_propagate(False)
         self.design_width = width
         self.command = command
@@ -640,36 +818,36 @@ class ConfirmDialog(ctk.CTkToplevel):
         self.destroy()
 
 
-class StopHintDialog(ctk.CTkToplevel):
-    def __init__(self, parent, settings_path, on_ok):
+class HintDialog(ctk.CTkToplevel):
+    """Info popup with a 'Don't show again' checkbox that is remembered in settings.json."""
+    def __init__(self, parent, settings_path, setting_key, title, heading, text, ok_text, on_ok,
+                 height=250):
         super().__init__(parent)
         begin_draw(self)
         self.settings_path = settings_path
+        self.setting_key = setting_key
         self.on_ok = on_ok
-        self.title("How to Stop")
-        self.geometry("400x200")
+        width = 440
+        self.title(title)
         self.resizable(False, False)
         self.configure(fg_color=SIDEBAR)
         self.transient(parent)
         self.grab_set()
         self.update_idletasks()
-        px = parent.winfo_x() + (parent.winfo_width() - 400) // 2
-        py = parent.winfo_y() + (parent.winfo_height() - 200) // 2
-        self.geometry(f"400x200+{px}+{py}")
-        ctk.CTkLabel(self, text="Music is about to start playing!",
-                     font=ctk.CTkFont("Segoe UI", 14, "bold"), text_color=TEXT).pack(pady=(22, 6))
-        ctk.CTkLabel(self,
-                     text='To stop playback at any time, press  ESC  (or  "  ).\n'
-                          "It works even while the game window has focus.",
-                     font=ctk.CTkFont("Segoe UI", 12), text_color=MUTED,
-                     justify="center", wraplength=360).pack(pady=(0, 14))
+        px = parent.winfo_x() + (parent.winfo_width() - width) // 2
+        py = parent.winfo_y() + (parent.winfo_height() - height) // 2
+        self.geometry(f"{width}x{height}+{max(px, 0)}+{max(py, 0)}")
+        ctk.CTkLabel(self, text=heading, font=ctk.CTkFont("Segoe UI", 14, "bold"),
+                     text_color=TEXT).pack(pady=(22, 6))
+        ctk.CTkLabel(self, text=text, font=ctk.CTkFont("Segoe UI", 12), text_color=MUTED,
+                     justify="center", wraplength=390).pack(pady=(0, 14))
         bottom = ctk.CTkFrame(self, fg_color="transparent")
-        bottom.pack(fill="x", padx=20)
+        bottom.pack(side="bottom", fill="x", padx=20, pady=(0, 18))
         self.dont_show_var = ctk.BooleanVar(value=False)
         ctk.CTkCheckBox(bottom, text="Don't show again", variable=self.dont_show_var,
                         text_color=MUTED, font=ctk.CTkFont("Segoe UI", 11),
                         **CHECKBOX_STYLE).pack(side="left")
-        ctk.CTkButton(bottom, text="OK, Start", width=110, height=34,
+        ctk.CTkButton(bottom, text=ok_text, width=110, height=34,
                       fg_color=ACCENT, hover_color=ACCENT_HOVER, text_color=ON_ACCENT,
                       font=ctk.CTkFont("Segoe UI", 12, "bold"),
                       command=self._ok).pack(side="right")
@@ -680,11 +858,11 @@ class StopHintDialog(ctk.CTkToplevel):
             try:
                 with open(self.settings_path, "r", encoding="utf-8") as f:
                     data = json.load(f)
-                data["settings"][0]["hide_stop_hint"] = True
+                data["settings"][0][self.setting_key] = True
                 with open(self.settings_path, "w", encoding="utf-8") as f:
                     json.dump(data, f, indent=4, ensure_ascii=False)
             except Exception:
-                pass
+                log.exception("Could not save hint setting %s", self.setting_key)
         self.destroy()
         self.on_ok()
 
@@ -716,11 +894,18 @@ class App(ctk.CTk):
         self.timer_start = 0
         self.timer_ms = 0
 
+        self.key_map = {key: key for key in KEY_ORDER}   # default key -> key pressed in the game
+        self._sent_chords = 0
+        self._sent_keys = 0
+        self._missing_sounds = set()
+
         self.sheets_dir = writable_path("sheets")
         self.sounds_dir = resource_path("key_sounds")
         self.settings_path = writable_path("settings.json")
         self._ensure_settings_file()
         self._copy_default_sheets_if_needed()
+        log.info("Paths | sheets=%s | sounds=%s (exists=%s) | settings=%s",
+        self.sheets_dir, self.sounds_dir, os.path.isdir(self.sounds_dir), self.settings_path)
 
         self.after(5, self.process_key_queue)
         self.build_ui()
@@ -801,7 +986,12 @@ class App(ctk.CTk):
                     "changelog": "",
                     "version": "3.0",
                     "target_window": "",
-                    "hide_stop_hint": False
+                    "hide_stop_hint": False,
+                    "hide_instrument_hint": False,
+                    "hide_instrument_hint": False,
+                    "cat_enabled": True,
+                    "cat_position": "center",
+                    "cat_arm": "thick"
                 }]
             }
             try:
@@ -837,7 +1027,7 @@ class App(ctk.CTk):
     def refresh_music_list(self):
         self.selected_music_name = None
         try:
-            names = sorted(os.listdir(self.sheets_dir), key=str.lower)
+            names = sorted(os.listdir(self.sheets_dir), key=sort_key)
         except FileNotFoundError:
             self.music_list.set_items([], "'sheets' folder not found", DANGER)
             return
@@ -898,7 +1088,7 @@ class App(ctk.CTk):
         content = ctk.CTkFrame(self.main, fg_color=BG, corner_radius=0)
         content.pack(side="right", fill="both", expand=True)
         top_bar = ctk.CTkFrame(content, fg_color="transparent", height=60)
-        top_bar.pack(fill="x", padx=20, pady=15)
+        top_bar.pack(fill="x", padx=20, pady=(12,0))
         ctk.CTkLabel(top_bar, text="Instrument:", text_color=TEXT,
                      font=ctk.CTkFont(size=13)).pack(side="left", padx=(0, 10))
         try:
@@ -940,12 +1130,31 @@ class App(ctk.CTk):
 
     def build_button_grid(self, parent):
         self.buttons = {key: None for key in KEY_ORDER}   # only used for key lookups
-        self.keypad = KeyPad(parent, lambda k: self.trigger_button(k, show_note=True))
-        self.keypad.pack(pady=25)
+        self.keypad_parent = parent
+        self.keypad = None
+        self._build_keypad()
+
+    def _build_keypad(self):
+        """(Re)builds the key layout. Called at startup and whenever the cat settings change."""
+        if self.keypad is not None:
+            self.keypad.destroy()
+        cat = get_cat_settings(self.settings_path)
+        self.keypad = KeyPad(self.keypad_parent, lambda k: self.trigger_button(k, show_note=True),
+                             cat if cat["enabled"] else None)
+        if self.keypad.cat:
+            self.keypad.cat.mouse_follow = lambda: not self.is_playing    # çalarken fareye bakma
+        options: dict = {"pady": (6, 0)} if cat["enabled"] else {"pady": 0, "expand": True}
+        play = getattr(self, "play_container", None)
+        if play is not None:
+            options["before"] = play         # yeniden kurulunca sıra bozulmasın
+        self.keypad.pack(**options)
+
+    def apply_cat_settings(self):
+        self._build_keypad()
 
     def build_play_controls(self, parent):
-        play_container = ctk.CTkFrame(parent, fg_color=BG)
-        play_container.pack(side="right", padx=40, pady=20)
+        self.play_container = play_container = ctk.CTkFrame(parent, fg_color=BG)
+        play_container.pack(side="bottom", anchor="e", padx=40, pady=(0, 16))
         self.play_here_btn = ctk.CTkButton(play_container, text="Play Here", width=140, height=45,
                                             corner_radius=10, fg_color=PLAY_1, hover_color=PLAY_1_HOVER,
                                             text_color=ON_ACCENT, font=ctk.CTkFont(size=14, weight="bold"),
@@ -1077,6 +1286,7 @@ class App(ctk.CTk):
     # ================= CORE =================
 
     def change_instrument(self, choice):
+        log.info("Instrument changed: %s", choice)
         self._preload_instrument(choice)
         self.current_instrument = choice
         if choice in UNSTABLE_INSTRUMENTS:
@@ -1102,13 +1312,13 @@ class App(ctk.CTk):
         self.status_label.configure(text=message)
         self._status_after_id = self.after(3000, lambda: self.status_label.configure(text="Ready"))
 
-    def _should_show_stop_hint(self):
-        try:
-            with open(self.settings_path, "r", encoding="utf-8") as f:
-                data = json.load(f)
-            return not data["settings"][0].get("hide_stop_hint", False)
-        except Exception:
-            return True
+    # def _should_show_stop_hint(self):
+    #     try:
+    #         with open(self.settings_path, "r", encoding="utf-8") as f:
+    #             data = json.load(f)
+    #         return not data["settings"][0].get("hide_stop_hint", False)
+    #     except Exception:
+    #         return True
 
     # ================= KEY HANDLING =================
 
@@ -1153,6 +1363,8 @@ class App(ctk.CTk):
 
     def _get_sound(self, instrument, index):
         cache_key = (instrument, index)
+
+        
         sound = self.sound_cache.get(cache_key)
         if sound is None:
             path = os.path.join(self.sounds_dir, instrument, f"{index}.mp3")
@@ -1160,6 +1372,12 @@ class App(ctk.CTk):
                 return None
             sound = pygame.mixer.Sound(path)
             self.sound_cache[cache_key] = sound
+
+            if not os.path.exists(path):
+                if cache_key not in self._missing_sounds:
+                    self._missing_sounds.add(cache_key)
+                    log.warning("Sound file missing: %s", path)
+                return None
         return sound
 
     def _preload_instrument(self, instrument):
@@ -1187,7 +1405,8 @@ class App(ctk.CTk):
     # ================= ANIMATION =================
 
     def start_animation(self, key):
-        self.keypad.pulse(key)
+        if self.keypad is not None:
+            self.keypad.pulse(key)
 
     # ================= PLAYBACK =================
 
@@ -1200,11 +1419,7 @@ class App(ctk.CTk):
             return ""
 
     def _is_target_focused(self, target_title):
-        try:
-            active = gw.getActiveWindow()
-            return active is not None and active.title == target_title
-        except Exception:
-            return False
+        return get_foreground_info()[0] == target_title
 
     def _wait_for_focus(self, target_title):
         while not self._is_target_focused(target_title):
@@ -1241,24 +1456,48 @@ class App(ctk.CTk):
             return
         target = self._get_target_window()
         if not target:
+            log.warning("Play at Game pressed but no target window is set")
             self.update_status("No window selected — set it in Settings")
             return
         windows = gw.getWindowsWithTitle(target)
+        log.info("Play at Game pressed | target=%r | matching windows=%d", target, len(windows))
         if not windows:
+            log.warning("Target window not found: %r", target)
             self.update_status("Window not found: open the game first")
             return
         self._maybe_show_hint(mode="game")
 
     def _maybe_show_hint(self, mode):
-        if self._should_show_stop_hint():
-            StopHintDialog(self, self.settings_path, on_ok=lambda: self.start_playback(mode))
+        def show_stop_hint():
+            if self._hint_enabled("hide_stop_hint"):
+                HintDialog(self, self.settings_path, "hide_stop_hint",
+                           title="How to Stop",
+                           heading="Music is about to start playing!",
+                           text='To stop playback at any time, press  ESC  (or  "  ).\n'
+                                "It works even while the game window has focus.",
+                           ok_text="OK, Start", on_ok=lambda: self.start_playback(mode), height=210)
+            else:
+                self.start_playback(mode)
+
+        if mode == "game" and self._hint_enabled("hide_instrument_hint"):
+            HintDialog(self, self.settings_path, "hide_instrument_hint",
+                       title="Before You Start",
+                       heading="Open your instrument first!",
+                       text="Take out your instrument in the game (Windsong Lyre, etc.) so the note "
+                            "keys are visible on screen.\n\n"
+                            "After pressing OK, click once on the game window so it gets focus. "
+                            "Playback starts as soon as the game is focused.",
+                       ok_text="OK", on_ok=show_stop_hint, height=290)
         else:
-            self.start_playback(mode)
+            show_stop_hint()
 
     def start_playback(self, mode):
         self.is_playing = True
         self._play_generation += 1
         generation = self._play_generation
+        self.key_map = self._load_key_map()
+        self._sent_chords = 0
+        self._sent_keys = 0
         self.play_indicator.configure(text="PLAYING  ·  press ESC to stop")
         self.play_here_btn.configure(text="⏹ Stop", command=self.stop_playback)
         self.play_game_btn.configure(text="⏹ Stop", command=self.stop_playback)
@@ -1267,6 +1506,8 @@ class App(ctk.CTk):
         self.play_thread.start()
 
     def stop_playback(self, message="Stopped"):
+        log.info("Playback stopped: %s", message)
+        log.info("Stop key pressed")
         self.is_playing = False
         self._play_generation += 1               # retires the worker and the stop-key watcher
         self.play_indicator.configure(text="")
@@ -1308,6 +1549,12 @@ class App(ctk.CTk):
             if not data:
                 raise ValueError("Empty music file")
             target_title = self._get_target_window() if mode == "game" else ""
+            sheet_format = next((k for k in ("notes", "columns", "songNotes") if k in data[0]), "unknown")
+            _, exe_name, _ = get_foreground_info()
+            log.info("Playback started | mode=%s | song=%s | format=%s | instrument=%s | target=%r | "
+                     "foreground app=%s | keyboard layout=%s",
+                     mode, self.selected_music_name, sheet_format, self.current_instrument,
+                     target_title, exe_name, describe_active_layout())
             if "notes" in data[0]:
                 self.current_bpm = None
                 self.after(0, lambda: self.bpm_label.configure(text=""))
@@ -1323,18 +1570,23 @@ class App(ctk.CTk):
                 self.after(0, lambda: self.bpm_label.configure(text=f"{bpm} BPM"))
                 self._play_song_notes_format(data[0]["songNotes"], mode, target_title)
             else:
-                print(f"DEBUG: unknown format, keys={list(data[0].keys()) if isinstance(data, list) else data}")
-                raise ValueError("Unknown format")
+                raise ValueError(f"Unknown format, keys={list(data[0].keys())}")
             if self.is_playing:                  # still playing at the end = the song finished by itself
                 message = "Finished"
         except FileNotFoundError:
+            log.error("Sheet file not found: %s", self.selected_music_name)
             message = "File not found"
         except json.JSONDecodeError:
+            log.error("Invalid JSON in sheet: %s", self.selected_music_name)
             message = "Invalid JSON"
         except Exception as e:
-            print(f"PLAYBACK ERROR:\n{traceback.format_exc()}")
+            log.exception("Playback error")
             message = f"Error: {str(e)[:60]}"
         finally:
+            log.info("Playback ended | result=%s | chords sent=%d | keys sent=%d",
+                     message or "stopped", self._sent_chords, self._sent_keys)
+            if mode == "game" and self._sent_chords == 0:
+                log.warning("No keys were sent to the game (the game window was probably never focused)")
             try:
                 self.after(0, lambda m=message: self._finish_playback(generation, m))
             except Exception:
@@ -1348,10 +1600,8 @@ class App(ctk.CTk):
             if not self.is_playing:
                 break
             if mode == "game" and target_title and not self._is_target_focused(target_title):
-                self.after(0, lambda: self.update_status("Paused — focus lost"))
-                if not self._wait_for_focus(target_title):
+                if not self._pause_until_focused(target_title):
                     break
-                self.after(0, lambda: self.update_status("Resumed"))
             tempo = TEMPO_DICT.get(column[0], 1)
             wait_time = max(wait / tempo, min_wait)
             if not column[1]:
@@ -1366,13 +1616,7 @@ class App(ctk.CTk):
                     keys_to_press.append(KEYS[idx])
             if not self.is_playing:
                 break
-            if mode == "here":
-                for key in keys_to_press:
-                    self.press_key(key)
-            else:
-                for key in keys_to_press:
-                    pyautogui.press(key)
-                    self.key_queue.put(key)
+            self._send_keys(keys_to_press, mode)
             if not self._sleep(wait_time):
                 break
 
@@ -1383,17 +1627,26 @@ class App(ctk.CTk):
             for key in keys:
                 self.press_key(key)
         else:
-            for key in keys:
+            real_keys = [str(self.key_map.get(key, key)) for key in keys]
+            if self._sent_chords == 0:
+                _, exe_name, _ = get_foreground_info()
+                log.info("First chord sent to game | keys=%s | foreground app=%s | keyboard layout=%s",
+                         real_keys, exe_name, describe_active_layout())
+            for key in real_keys:
                 pyautogui.keyDown(key)
-            for key in keys:
+            for key in real_keys:
                 pyautogui.keyUp(key)
             for key in keys:
-                self.key_queue.put(key)
+                self.key_queue.put(key)          # animation uses the default key names
+        self._sent_chords += 1
+        self._sent_keys += len(keys)
 
     def _run_timeline(self, events, mode, target_title=""):
         """events: {time_ms: [keys]}. Plays them on a real-time clock. The game window focus is only
-        checked right before a chord is sent (not every few ms), and playback pauses while it is lost."""
+        checked right before a chord is sent, and playback pauses while it is lost."""
         events = merge_close_events(events)
+        if events:
+            log.info("Timeline ready | %d chords | %.1f s", len(events), max(events) / 1000)
         start = time.perf_counter()
         for note_time in sorted(events):
             while True:
@@ -1405,11 +1658,9 @@ class App(ctk.CTk):
                     continue
                 if mode == "game" and target_title and not self._is_target_focused(target_title):
                     pause_start = time.perf_counter()
-                    self.after(0, lambda: self.update_status("Paused — focus lost"))
-                    if not self._wait_for_focus(target_title):
+                    if not self._pause_until_focused(target_title):
                         return
                     start += time.perf_counter() - pause_start   # don't skip notes after a pause
-                    self.after(0, lambda: self.update_status("Resumed"))
                     continue
                 break
             self._send_keys(events[note_time], mode)
@@ -1443,6 +1694,51 @@ class App(ctk.CTk):
                 keys.append(key)
         self._run_timeline(events, mode, target_title)
 
+
+    def report_callback_exception(self, exc, val, tb):
+        """Tkinter swallows errors inside callbacks: this puts them in the log."""
+        log.error("Tkinter callback error", exc_info=(exc, val, tb))
+
+    def _hint_enabled(self, setting_key):
+        try:
+            with open(self.settings_path, "r", encoding="utf-8") as f:
+                data = json.load(f)
+            return not data["settings"][0].get(setting_key, False)
+        except Exception:
+            return True
+
+    def _load_key_map(self):
+        """default key -> key set in Settings > Key Bindings (what is really pressed in the game)."""
+        try:
+            with open(self.settings_path, "r", encoding="utf-8") as f:
+                saved = json.load(f)["settings"][0].get("keys", "").split()
+        except Exception:
+            saved = []
+        mapping = {default: (saved[i] if i < len(saved) else default)
+                   for i, default in enumerate(KEY_ORDER)}
+        changed = {d: c for d, c in mapping.items() if d != c}
+        if changed:
+            log.info("Custom key bindings in use: %s", changed)
+        unknown = [c for c in mapping.values() if c not in pyautogui.KEYBOARD_KEYS]
+        if unknown:
+            log.warning("Keys unknown to pyautogui (they will be ignored in game): %s", unknown)
+        return mapping
+
+    def _pause_until_focused(self, target_title):
+        """Game window is not focused: wait until it is. Returns False if playback was stopped."""
+        _, exe_name, _ = get_foreground_info()
+        log.warning("Game window not focused (foreground app: %s) - waiting", exe_name or "unknown")
+        self.after(0, lambda: self.update_status("Paused — focus lost"))
+        self.after(0, lambda: self.play_indicator.configure(text="WAITING  ·  click on the game window"))
+        started = time.perf_counter()
+        if not self._wait_for_focus(target_title):
+            log.info("Stopped while waiting for the game window")
+            return False
+        log.info("Game window focused after %.1f s", time.perf_counter() - started)
+        self.after(0, lambda: self.update_status("Resumed"))
+        self.after(0, lambda: self.play_indicator.configure(text="PLAYING  ·  press ESC to stop"))
+        return True
+
     def destroy(self):
         self.processing = False
         self.is_playing = False
@@ -1458,8 +1754,10 @@ if __name__ == "__main__":
     except Exception:
         pass
 
-    if not check_admin():
-        request_admin_and_restart()
+    admin = bool(check_admin())
+    log_system_info(load_bundled_info().get("version", "?"), admin)
+    if not admin:
+        log.warning("Not running as administrator - Play at Game may not work")
     ctk.set_appearance_mode(APPEARANCE_MODE)
     app = App()
     app.mainloop()

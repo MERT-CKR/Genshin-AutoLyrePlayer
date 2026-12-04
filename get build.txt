@@ -1,1 +1,1 @@
-pyinstaller --onefile --windowed --icon=assets/logo.png --add-data "assets;assets" --add-data "key_sounds;key_sounds" --add-data "sheets;sheets" --add-data "settings.json;." --name "GenshinAutoPlayer" main.py
+pyinstaller --onefile --windowed --icon=assets/logo.png --add-data "assets/logo.png;assets" --add-data "assets/github.png;assets" --add-data "assets/Discord.png;assets" --add-data "key_sounds;key_sounds" --add-data "sheets;sheets" --add-data "settings.json;." --collect-all customtkinter --hidden-import PIL._tkinter_finder --name "GenshinAutoPlayer" main.py

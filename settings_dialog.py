@@ -4,9 +4,13 @@ import json
 import os
 import webbrowser
 import threading
+import time
 import sys
+from typing import Any, Dict
 
 from theme import *
+from logger import log, get_log_path
+from window_utils import list_open_windows, get_window_icon, is_game_window
 
 try:
     import requests
@@ -44,7 +48,62 @@ ICON_SAVE      = "💾"
 ICON_RESET     = "↺"
 
 WINDOW_WIDTH = 780
-WINDOW_HEIGHT = 660
+WINDOW_HEIGHT = 680
+
+# Tab icons come from the Segoe MDL2 Assets font (ships with Windows 10 / 11).
+# It is monochrome and looks the same on every PC, unlike emoji.
+ICON_FONT = "Segoe MDL2 Assets"
+GLYPH_SETTINGS = "\uE713"
+GLYPH_UPDATES = "\uE895"
+GLYPH_KEYBOARD = "\uE765"
+GLYPH_HELP = "\uE897"
+GLYPH_ABOUT = "\uE946"
+GLYPH_CAT = "\uE734"
+
+FAQ_ITEMS = [
+    ("How do I play a song in the game?",
+     "1.  Run the app as Administrator (it asks automatically).\n"
+     "2.  Start Genshin Impact and enter the world (windowed or borderless is fine).\n"
+     "3.  Settings → Key Bindings → Select Game Window → choose “Genshin Impact” → Select.\n"
+     "     You only need to do this once.\n"
+     "4.  In the game, take out your instrument (Windsong Lyre, etc.) so the note keys are on screen.\n"
+     "5.  In the app, pick the same instrument and a song, then press Play at Game.\n"
+     "6.  Click once on the game window so it has focus. Playback starts as soon as the game is focused.\n"
+     "7.  Press ESC (or \") at any time to stop."),
+    ("What is “focus” and how do I use it?",
+     "Focus means which window is active, the one that receives your keyboard input. The app sends the "
+     "note keys to Genshin Impact, and Windows only delivers them to the window that has focus.\n\n"
+     "•  After pressing Play at Game, click once anywhere on the game window. Playback starts as soon as "
+     "the game has focus.\n"
+     "•  If you Alt-Tab or click another window, playback pauses by itself and the app shows "
+     "“WAITING · click on the game window”. Click the game again and it continues where it stopped. "
+     "No notes are skipped.\n"
+     "•  ESC stops playback no matter which window has focus."),
+    ("The keys in the game must match the keys in the app",
+     "The app presses the keys you set in Settings → Key Bindings. They must be exactly the same as "
+     "the instrument keys in the game, otherwise the wrong notes (or nothing) will play.\n\n"
+     "Default layout:\n"
+     "     Q W E R T Y U\n     A S D F G H J\n     Z X C V B N M\n\n"
+     "If you changed the instrument keys in the game, enter the same keys in Settings → Key Bindings "
+     "and press Save Keys. A QWERTY-based keyboard layout works best; other layouts "
+     "(for example AZERTY) can press different physical keys."),
+    ("Which window should I select?",
+     "Select “Genshin Impact”. If it is found, it is listed under “Game” at the top. This app's own "
+     "windows are never shown. If the game is not in the list, open the game first and reopen the window."),
+    ("Nothing happens / the game is silent",
+     "•  Check that the app runs as Administrator.\n"
+     "•  Check that you selected the “Genshin Impact” window, not another one.\n"
+     "•  Click on the game window after pressing Play at Game. While the game is not focused, the "
+     "app waits and shows “WAITING · click on the game window”.\n"
+     "•  The instrument must be open in the game, with the same keys as in the app.\n"
+     "•  “Play Here” plays the sound inside this app. “Play at Game” only sends key presses, so the sound "
+     "comes from the game itself."),
+    ("Something is broken. What should I send to the developer?",
+     "The app writes a log file that records every step (selected window, focus changes, errors, crashes) "
+     "together with your keyboard layout and Windows language. Press “Show Log File” below to see app.log "
+     "in Explorer, then press “Ask Developer” (Discord: luvica0) and drag the file into the chat, "
+     "or attach it to a GitHub issue."),
+]
 
 
 # ══════════════════════════════════════════════════════════════════════════════
@@ -110,57 +169,185 @@ def save_settings(path: str, new_keys: dict) -> bool:
         print(f"Save error: {e}")
         return False
 
+def save_values(path: str, values: dict) -> bool:
+    """Writes any number of keys into settings[0], leaving everything else untouched."""
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        data["settings"][0].update(values)
+        with open(path, "w", encoding="utf-8") as f:
+            json.dump(data, f, indent=4, ensure_ascii=False)
+        return True
+    except Exception as e:
+        print(f"Save error: {e}")
+        return False
+
+
+def get_cat_settings(path: str) -> dict:
+    settings = load_settings(path)
+    position = settings.get("cat_position", "center")
+    arm = settings.get("cat_arm", "thick")
+    return {
+        "enabled": bool(settings.get("cat_enabled", True)),
+        "position": position if position in ("center", "right") else "center",
+        "arm": arm if arm in ("thick", "thin") else "thick",
+    }
+
 
 # ══════════════════════════════════════════════════════════════════════════════
 class WindowPickerDialog(ctk.CTkToplevel):
+    WIDTH, HEIGHT = 480, 620
+    ICON_SIZE = 24
+
     def __init__(self, parent, on_select):
         super().__init__(parent)
         begin_draw(self)
         self.on_select = on_select
+        self.selected_title = None
+        self.rows = {}
+        self._images = []                    # keep references, or the icons disappear
         self.title("Select Game Window")
-        self.geometry("420x380")
         self.resizable(False, False)
         self.configure(fg_color=BG)
         self.transient(parent)
         self.grab_set()
+        px = parent.winfo_x() + (parent.winfo_width() - self.WIDTH) // 2
+        py = parent.winfo_y() + (parent.winfo_height() - self.HEIGHT) // 2
+        self.geometry(f"{self.WIDTH}x{self.HEIGHT}+{max(px, 0)}+{max(py, 0)}")
 
-        px = parent.winfo_x() + (parent.winfo_width() - 420) // 2
-        py = parent.winfo_y() + (parent.winfo_height() - 380) // 2
-        self.geometry(f"420x380+{max(px, 0)}+{max(py, 0)}")
+        info = ctk.CTkFrame(self, fg_color=ACCENT_SOFT, corner_radius=10)
+        info.pack(fill="x", padx=20, pady=(18, 10))
+        ctk.CTkLabel(info, text="Select the “Genshin Impact” game window",
+                     font=ctk.CTkFont("Segoe UI", 14, "bold"), text_color=TEXT).pack(pady=(12, 2))
+        ctk.CTkLabel(info, text="After pressing Select, click once on the game window\n"
+                                "so it gets focus. Playback starts when the game is focused.",
+                     font=ctk.CTkFont("Segoe UI", 12), text_color=MUTED,
+                     justify="center").pack(pady=(0, 12))
 
-        ctk.CTkLabel(self, text="Select the game window:", font=ctk.CTkFont("Segoe UI", 13),
-                     text_color=TEXT).pack(pady=(20, 8))
+        self.listbox = ctk.CTkScrollableFrame(self, fg_color=SIDEBAR, **SCROLL_STYLE)
+        self.listbox.pack(fill="both", expand=True, padx=20)
 
-        self.listbox = ctk.CTkScrollableFrame(self, fg_color=SIDEBAR, height=240, **SCROLL_STYLE)
-        self.listbox.pack(fill="x", padx=20)
+        self.select_btn = ctk.CTkButton(self, text="✓ Select", width=160, height=38, fg_color=ACCENT,
+                                        hover_color=ACCENT_HOVER, text_color=ON_ACCENT,
+                                        state="disabled", command=self._confirm)
+        self.select_btn.pack(pady=14)
 
-        self.selected_var = ctk.StringVar()
         self._load_windows()
-        ctk.CTkButton(self, text="✓ Select", width=160, height=38, fg_color=ACCENT,
-                      hover_color=ACCENT_HOVER, text_color=ON_ACCENT,
-                      command=self._confirm).pack(pady=14)
+        self.bind("<Escape>", lambda e: self.destroy())
         end_draw(self)
 
     def _load_windows(self):
         try:
-            import pygetwindow as gw
-            windows = sorted([w.title for w in gw.getAllWindows() if w.title.strip()])
+            windows = list_open_windows()
+            game = [w for w in windows if is_game_window(w["title"])]
+            others = sorted((w for w in windows if not is_game_window(w["title"])),
+                            key=lambda w: w["title"].lower())
+            log.info("Window picker opened | %d windows listed | Genshin Impact found: %s",
+                     len(windows), bool(game))
+            icon_bg = tuple(int(CARD[i:i + 2], 16) for i in (1, 3, 5))
 
-            for title in windows:
-                row = ctk.CTkFrame(self.listbox, fg_color="transparent")
-                row.pack(fill="x", pady=1)
-                ctk.CTkRadioButton(row, text=title, variable=self.selected_var, value=title,
-                                   text_color=TEXT, font=ctk.CTkFont("Segoe UI", 11),
-                                   **RADIO_STYLE).pack(anchor="w", padx=10, pady=3)
-
+            if game:
+                self._add_header("🎮  Game", ACCENT)
+                for window in game:
+                    self._add_row(window, icon_bg)
+                if others:
+                    self._add_header("Other windows", SUBTLE)
+            else:
+                ctk.CTkLabel(self.listbox, text="Genshin Impact window not found. Open the game first, "
+                                                "then reopen this window.",
+                             font=ctk.CTkFont("Segoe UI", 11), text_color=WARNING,
+                             wraplength=380, justify="left").pack(anchor="w", padx=8, pady=(6, 8))
+            for window in others:
+                self._add_row(window, icon_bg)
         except Exception as e:
+            log.exception("Could not list windows")
             ctk.CTkLabel(self.listbox, text=f"Error: {e}", text_color=DANGER).pack()
 
+    def _add_header(self, text, color):
+        ctk.CTkLabel(self.listbox, text=text, font=ctk.CTkFont("Segoe UI", 12, "bold"),
+                     text_color=color).pack(anchor="w", padx=8, pady=(8, 4))
+
+    def _add_row(self, window, icon_bg):
+        title = window["title"]
+        row = ctk.CTkFrame(self.listbox, fg_color=CARD, corner_radius=8,
+                           border_width=2, border_color=BORDER)
+        row.pack(fill="x", pady=2, padx=2)
+
+        image = get_window_icon(window, size=32, bg_rgb=icon_bg)
+        if image is not None:
+            ctk_image = ctk.CTkImage(light_image=image, size=(self.ICON_SIZE, self.ICON_SIZE))
+            self._images.append(ctk_image)
+            icon = ctk.CTkLabel(row, image=ctk_image, text="", width=self.ICON_SIZE)
+        else:
+            icon = ctk.CTkLabel(row, text="▫", width=self.ICON_SIZE, text_color=SUBTLE)
+        icon.pack(side="left", padx=(10, 8), pady=8)
+
+        shown = title if len(title) <= 48 else title[:47] + "…"
+        label = ctk.CTkLabel(row, text=shown, anchor="w", text_color=TEXT,
+                             font=ctk.CTkFont("Segoe UI", 12))
+        label.pack(side="left", fill="x", expand=True, padx=(0, 10))
+
+        for widget in (row, icon, label):
+            widget.bind("<Button-1>", lambda e, t=title: self._select(t))
+            widget.bind("<Double-Button-1>", lambda e, t=title: (self._select(t), self._confirm()))
+        self.rows[title] = row
+
+    def _select(self, title):
+        if self.selected_title in self.rows:
+            self.rows[self.selected_title].configure(border_color=BORDER)
+        self.selected_title = title
+        self.rows[title].configure(border_color=ACCENT)
+        self.select_btn.configure(state="normal")
+
     def _confirm(self):
-        val = self.selected_var.get()
-        if val:
-            self.on_select(val)
-            self.destroy()
+        if not self.selected_title:
+            return
+        log.info("Target window selected: %r (is Genshin Impact: %s)",
+                 self.selected_title, is_game_window(self.selected_title))
+        self.on_select(self.selected_title)
+        self.destroy()
+
+
+class NavTab(ctk.CTkFrame):
+    """One tab button: monochrome Segoe MDL2 icon + text."""
+    def __init__(self, parent, glyph, text, command):
+        super().__init__(parent, fg_color="transparent", corner_radius=10)
+        self.command = command
+        self.active = False
+        self.icon = ctk.CTkLabel(self, text=glyph, width=22, text_color=MUTED,
+                                 font=ctk.CTkFont(ICON_FONT, 15))
+        self.icon.pack(side="left", padx=(14, 6), pady=9)
+        self.label = ctk.CTkLabel(self, text=text, text_color=MUTED,
+                                  font=ctk.CTkFont("Segoe UI", 13, "bold"))
+        self.label.pack(side="left", padx=(0, 16))
+        for widget in (self, self.icon, self.label):
+            widget.bind("<Button-1>", lambda e: self.command())
+            widget.bind("<Enter>", lambda e: self._paint(True))
+            widget.bind("<Leave>", lambda e: self._paint(self._pointer_inside()))
+        try:
+            self.configure(cursor="hand2")
+        except Exception:
+            pass
+
+    def _pointer_inside(self):
+        x, y = self.winfo_pointerxy()
+        left, top = self.winfo_rootx(), self.winfo_rooty()
+        return left <= x < left + self.winfo_width() and top <= y < top + self.winfo_height()
+
+    def _paint(self, hovered):
+        if self.active:
+            fill, icon_color, text_color = ACCENT_SOFT, ACCENT, TEXT
+        elif hovered:
+            fill, icon_color, text_color = HOVER_COLOR, TEXT, TEXT
+        else:
+            fill, icon_color, text_color = "transparent", MUTED, MUTED
+        self.configure(fg_color=fill)
+        self.icon.configure(text_color=icon_color)
+        self.label.configure(text_color=text_color)
+
+    def set_active(self, active):
+        self.active = active
+        self._paint(self._pointer_inside())
 
 
 class SettingsDialog(ctk.CTkToplevel):
@@ -176,6 +363,9 @@ class SettingsDialog(ctk.CTkToplevel):
         self.settings["version"] = bundled.get("version", self.settings.get("version", "?"))
         self.settings["changelog"] = bundled.get("changelog", self.settings.get("changelog", ""))
         self.key_entries   = {}   # key_name → CTkEntry widget
+        self._checking = False
+        self._last_check = 0.0
+        self.current_page = None
 
         # ── window ─────────────────────────────────────────────────────────
         self.title("Settings")
@@ -204,6 +394,7 @@ class SettingsDialog(ctk.CTkToplevel):
         self._opening = False
         self.lift()
         self.focus_set()
+        self.after(400, lambda: self._check_updates(auto=True))   # every time the window opens (max once per 5 min)
 
     def _on_minimize(self, event=None):
         if event is not None and event.widget is not self:
@@ -232,7 +423,8 @@ class SettingsDialog(ctk.CTkToplevel):
         bundled = load_bundled_info()
         self.settings["version"] = bundled.get("version", self.settings.get("version", "?"))
         self.settings["changelog"] = bundled.get("changelog", self.settings.get("changelog", ""))
-        self._window_label.configure(text=f"Target: {self.settings.get('target_window') or 'Not set'}")
+        self._update_target_state()
+        self._show_page("updates")           # the window always opens on the Updates tab
         saved_keys = self.settings.get("keys", "").split()
         flat_defaults = [key for row in KEY_LAYOUT for key in row]
         for index, key in enumerate(flat_defaults):
@@ -241,18 +433,17 @@ class SettingsDialog(ctk.CTkToplevel):
             entry.insert(0, (saved_keys[index] if index < len(saved_keys) else key).upper())
             entry.configure(border_color=BORDER)
         self._keybind_status.configure(text="")
+        self._load_cat_controls()
 
     def _build(self):
         header = ctk.CTkFrame(self, fg_color=SIDEBAR, corner_radius=0, height=56)
         header.pack(fill="x")
         header.pack_propagate(False)
 
-        ctk.CTkLabel(
-            header,
-            text="⚙  Settings",
-            font=ctk.CTkFont("Segoe UI", 20, "bold"),
-            text_color=TEXT
-        ).pack(side="left", padx=24, pady=14)
+        ctk.CTkLabel(header, text=GLYPH_SETTINGS, font=ctk.CTkFont(ICON_FONT, 20),
+                     text_color=ACCENT).pack(side="left", padx=(24, 10))
+        ctk.CTkLabel(header, text="Settings", font=ctk.CTkFont("Segoe UI", 20, "bold"),
+                     text_color=TEXT).pack(side="left")
 
         ver = self.settings.get("version", "?")
         ctk.CTkLabel(
@@ -265,25 +456,54 @@ class SettingsDialog(ctk.CTkToplevel):
             padx=10, pady=4
         ).pack(side="right", padx=20)
 
-        self.tabview = ctk.CTkTabview(
-            self,
-            fg_color=BG,
-            segmented_button_fg_color=SIDEBAR,
-            segmented_button_selected_color=ACCENT_SOFT,
-            segmented_button_selected_hover_color=SELECTED_COLOR,
-            segmented_button_unselected_color=SIDEBAR,
-            segmented_button_unselected_hover_color=HOVER_COLOR,
-            text_color=TEXT,
-        )
-        self.tabview.pack(fill="both", expand=True, padx=16, pady=(8, 0))
+        self.tab_bar = ctk.CTkFrame(self, fg_color=SIDEBAR, corner_radius=12)
+        self.tab_bar.pack(fill="x", padx=16, pady=(10, 6))
+        self.tab_inner = ctk.CTkFrame(self.tab_bar, fg_color="transparent")
+        self.tab_inner.pack(pady=0)          # fill yok = ortada durur
 
-        self.tabview.add("🎹  Key Bindings")
-        self.tabview.add("🌐  About")
-        self.tabview.add("🔄  Updates")
+        body = ctk.CTkFrame(self, fg_color=BG, corner_radius=0)
+        body.pack(fill="both", expand=True, padx=16)
 
-        self._build_keybindings(self.tabview.tab("🎹  Key Bindings"))
-        self._build_about(self.tabview.tab("🌐  About"))
-        self._build_updates(self.tabview.tab("🔄  Updates"))
+        self.pages = {}
+        self.nav_tabs = {}
+        tabs = [
+            ("updates", GLYPH_UPDATES, "Updates", self._build_updates),
+            ("keys", GLYPH_KEYBOARD, "Key Bindings", self._build_keybindings),
+            ("cat", GLYPH_CAT, "Bongo Cat", self._build_cat),
+            ("faq", GLYPH_HELP, "FAQ", self._build_faq),
+            ("about", GLYPH_ABOUT, "About", self._build_about),
+        ]
+        for name, glyph, text, builder in tabs:
+            nav = NavTab(self.tab_inner, glyph, text, lambda n=name: self._show_page(n))   # parent: tab_inner
+            nav.pack(side="left", padx=6, pady=6)                                          # simetrik padx
+            page = ctk.CTkFrame(body, fg_color=BG, corner_radius=0)
+            builder(page)
+            self.pages[name] = page
+            self.nav_tabs[name] = nav
+        self._show_page("updates")
+
+    def _show_page(self, name):
+        for key, page in self.pages.items():
+            if key == name:
+                page.pack(fill="both", expand=True)
+            else:
+                page.pack_forget()
+        for key, nav in self.nav_tabs.items():
+            nav.set_active(key == name)
+        self.current_page = name
+
+    def _update_target_state(self):
+        """Warns until a game window has been chosen."""
+        target = self.settings.get("target_window") or ""
+        if target:
+            self._window_label.configure(text=f"Target: {target}", text_color=SUBTLE)
+            self._pick_btn.configure(border_color=BORDER, border_width=1)
+        else:
+            self._window_label.configure(
+                text="⚠  No game window selected yet. Press “Select Game Window” and choose "
+                     "“Genshin Impact”, otherwise Play at Game cannot work.",
+                text_color=WARNING, wraplength=620, justify="center")
+            self._pick_btn.configure(border_color=WARNING, border_width=2)
 
     # ══════════════════════════════════════════════════════════════════════════
     # 1. KEY BINDINGS TAB
@@ -403,6 +623,8 @@ class SettingsDialog(ctk.CTkToplevel):
             font=ctk.CTkFont("Segoe UI", 11), text_color=SUBTLE
         )
         self._window_label.pack()
+        self._pick_btn = btn_row2.winfo_children()[0]     # the "Select Game Window" button
+        self._update_target_state()
 
     def _reset_keys(self):
         for key, entry in self.key_entries.items():
@@ -521,6 +743,132 @@ class SettingsDialog(ctk.CTkToplevel):
                          text_color=MUTED, wraplength=460,
                          justify="center").pack(padx=16, pady=(0, 12))
 
+
+
+    # ══════════════════════════════════════════════════════════════════════════
+    # BONGO CAT TAB
+    # ══════════════════════════════════════════════════════════════════════════
+    def _build_cat(self, tab):
+        ctk.CTkLabel(tab, text="Bongo Cat", font=ctk.CTkFont("Segoe UI", 20, "bold"),
+                     text_color=TEXT).pack(pady=(26, 2))
+        ctk.CTkLabel(tab, text="The cat sits above the keys and taps along with every note.",
+                     font=ctk.CTkFont("Segoe UI", 12), text_color=MUTED).pack(pady=(0, 16))
+
+        card = ctk.CTkFrame(tab, fg_color=SIDEBAR, corner_radius=12)
+        card.pack(padx=40, fill="x")
+
+        self._cat_enabled_var = ctk.BooleanVar(value=True)
+        holder = self._cat_row(card, "Show Bongo Cat", "Turn the cat on or off")
+        ctk.CTkSwitch(holder, text="", width=46, variable=self._cat_enabled_var,
+                      progress_color=ACCENT, fg_color=BORDER, button_color=CARD,
+                      button_hover_color=HOVER_COLOR, command=self._on_cat_change).pack()
+
+        segment_style: Dict[str, Any] = dict(fg_color=BORDER, selected_color=ACCENT, selected_hover_color=ACCENT_HOVER,
+                             unselected_color=CARD, unselected_hover_color=HOVER_COLOR, text_color=TEXT,
+                             font=ctk.CTkFont("Segoe UI", 12, "bold"))
+        holder = self._cat_row(card, "Position", "Centered above the keys, or off to the right")
+        self._cat_position_btn = ctk.CTkSegmentedButton(holder, values=["Center", "Right"],
+                                                        command=self._on_cat_change, **segment_style)
+        self._cat_position_btn.pack()
+
+        holder = self._cat_row(card, "Arm style", "Thick arms, or a thin line that doesn't cover the keys",
+                               last=True)
+        self._cat_arm_btn = ctk.CTkSegmentedButton(holder, values=["Thick", "Thin"],
+                                                   command=self._on_cat_change, **segment_style)
+        self._cat_arm_btn.pack()
+
+        self._cat_status = ctk.CTkLabel(tab, text="", font=ctk.CTkFont("Segoe UI", 12),
+                                        text_color=SUCCESS)
+        self._cat_status.pack(pady=(14, 0))
+        self._load_cat_controls()
+
+    def _cat_row(self, parent, title, subtitle, last=False):
+        row = ctk.CTkFrame(parent, fg_color="transparent")
+        row.pack(fill="x", padx=18, pady=(14, 14 if last else 0))
+        text = ctk.CTkFrame(row, fg_color="transparent")
+        text.pack(side="left")
+        ctk.CTkLabel(text, text=title, anchor="w", font=ctk.CTkFont("Segoe UI", 13, "bold"),
+                     text_color=TEXT).pack(anchor="w")
+        ctk.CTkLabel(text, text=subtitle, anchor="w", font=ctk.CTkFont("Segoe UI", 11),
+                     text_color=SUBTLE).pack(anchor="w")
+        holder = ctk.CTkFrame(row, fg_color="transparent")
+        holder.pack(side="right")
+        return holder
+
+    def _load_cat_controls(self):
+        cat = get_cat_settings(self.settings_path)
+        self._cat_enabled_var.set(cat["enabled"])
+        self._cat_position_btn.set(cat["position"].capitalize())
+        self._cat_arm_btn.set(cat["arm"].capitalize())
+        self._update_cat_control_state()
+
+    def _update_cat_control_state(self):
+        state = "normal" if self._cat_enabled_var.get() else "disabled"
+        self._cat_position_btn.configure(state=state)
+        self._cat_arm_btn.configure(state=state)
+
+    def _on_cat_change(self, *_):
+        self._update_cat_control_state()
+        values = {
+            "cat_enabled": bool(self._cat_enabled_var.get()),
+            "cat_position": self._cat_position_btn.get().lower(),
+            "cat_arm": self._cat_arm_btn.get().lower(),
+        }
+        if save_values(self.settings_path, values):
+            self.settings.update(values)
+            self.parent_window.apply_cat_settings()      # rebuilds the key layout right away
+            self._cat_status.configure(text="✓ Applied", text_color=SUCCESS)
+        else:
+            self._cat_status.configure(text="❌ Save failed – check file permissions", text_color=DANGER)
+        self.after(2000, lambda: self._cat_status.configure(text=""))
+
+    # ══════════════════════════════════════════════════════════════════════════
+    # FAQ TAB
+    # ══════════════════════════════════════════════════════════════════════════
+    def _build_faq(self, tab):
+        # footer first, so it stays anchored to the bottom while the cards scroll
+        footer = ctk.CTkFrame(tab, fg_color="transparent")
+        footer.pack(side="bottom", fill="x", pady=(8, 8))
+        # packed from the right: the first button ends up farthest right
+        ctk.CTkButton(footer, text="💬  Ask Developer", width=180, height=36,
+                      fg_color=ACCENT, hover_color=ACCENT_HOVER, text_color=ON_ACCENT,
+                      font=ctk.CTkFont("Segoe UI", 12, "bold"),
+                      command=lambda: webbrowser.open(DISCORD_URL)).pack(side="right", padx=(8, 6))
+        ctk.CTkButton(footer, text="📄  Show Log File", width=170, height=36,
+                      font=ctk.CTkFont("Segoe UI", 12),
+                      command=self._show_log_file, **NEUTRAL_BUTTON).pack(side="right")
+        self._faq_status = ctk.CTkLabel(footer, text="", font=ctk.CTkFont("Segoe UI", 11),
+                                        text_color=SUCCESS)
+        self._faq_status.pack(side="left", padx=6)
+
+        ctk.CTkFrame(tab, fg_color=DIVIDER, height=1, corner_radius=0).pack(fill="x", pady=(4, 0))
+        scroller = ctk.CTkScrollableFrame(tab, fg_color=BG, corner_radius=0,
+                                          border_width=0, **SCROLL_STYLE)
+        scroller.pack(fill="both", expand=True)
+        for question, answer in FAQ_ITEMS:
+            card = ctk.CTkFrame(scroller, fg_color=SIDEBAR, corner_radius=12)
+            card.pack(fill="x", padx=6, pady=5)
+            ctk.CTkLabel(card, text=question, anchor="w", justify="left", wraplength=620,
+                         font=ctk.CTkFont("Segoe UI", 13, "bold"),
+                         text_color=TEXT).pack(fill="x", padx=16, pady=(12, 4))
+            ctk.CTkLabel(card, text=answer, anchor="w", justify="left", wraplength=620,
+                         font=ctk.CTkFont("Segoe UI", 12),
+                         text_color=MUTED).pack(fill="x", padx=16, pady=(0, 12))
+
+    def _show_log_file(self):
+        """Shows app.log in Explorer so it can be dragged into Discord or a GitHub issue."""
+        import subprocess
+        path = get_log_path()
+        log.info("Show log file pressed")
+        try:
+            if os.path.exists(path):
+                subprocess.Popen(f'explorer.exe /select,"{path}"')
+            else:
+                subprocess.Popen(f'explorer.exe "{os.path.dirname(path)}"')
+            self._faq_status.configure(text="app.log selected in Explorer", text_color=SUCCESS)
+        except Exception as e:
+            self._faq_status.configure(text=f"❌ Error: {str(e)[:30]}", text_color=DANGER)
+        self.after(6000, lambda: self._faq_status.configure(text=""))
     # ══════════════════════════════════════════════════════════════════════════
     # 3. UPDATES TAB
     # ══════════════════════════════════════════════════════════════════════════
@@ -582,7 +930,7 @@ class SettingsDialog(ctk.CTkToplevel):
                 "target_window": title
             })
             self.settings["target_window"] = title
-            self._window_label.configure(text=f"Target: {title}")
+            self._update_target_state()
         WindowPickerDialog(self, on_select)
 
     def _open_sheets_dir(self):
@@ -596,7 +944,11 @@ class SettingsDialog(ctk.CTkToplevel):
             self._keybind_status.configure(text=f"❌ Error: {str(e)[:30]}", text_color=DANGER)
         self.after(3000, lambda: self._keybind_status.configure(text=""))
 
-    def _check_updates(self):
+    def _check_updates(self, auto=False):
+        if self._checking:
+            return
+        if auto and time.time() - self._last_check < 300:    # reopened within 5 minutes: keep the last result
+            return
         if not HAS_REQUESTS:
             self._update_status_label.configure(
                 text="⚠  'requests' module not installed.",
@@ -604,16 +956,18 @@ class SettingsDialog(ctk.CTkToplevel):
             )
             return
 
+        self._checking = True
         self._check_btn.configure(text="⏳  Checking...", state="disabled")
         self._update_status_label.configure(text="Fetching version from GitHub...", text_color=MUTED)
         self._update_detail.configure(text="")
-
         threading.Thread(target=self._fetch_version, daemon=True).start()
 
     def _fetch_version(self):
         try:
             remote = fetch_remote_version()
-            local  = str(self.settings.get("version", "0"))
+            local = str(self.settings.get("version", "0"))
+            self._last_check = time.time()
+            log.info("Update check | local=%s | remote=%s", local, remote)
 
             if is_newer_version(remote, local):
                 self.after(0, lambda: self._show_update_result(
@@ -626,13 +980,14 @@ class SettingsDialog(ctk.CTkToplevel):
                     SUCCESS, show_open=False
                 ))
         except Exception as e:
+            log.warning("Update check failed: %s", e)
             message = f"❌  Could not reach GitHub: {str(e)[:60]}"
             self.after(0, lambda m=message: self._show_update_result(m, DANGER, show_open=False))
         finally:
+            self._checking = False
             self.after(0, lambda: self._check_btn.configure(
                 text="🔍  Check for Updates", state="normal"
             ))
-
     def _show_update_result(self, msg, color, show_open):
         self._update_status_label.configure(text=msg, text_color=color)
         if show_open:
