@@ -2,6 +2,16 @@
 
 Play music automatically in **Genshin Impact** using sheet files or MIDI files! A lightweight, open-source **Genshin auto instrument player** and **MIDI player** supporting the **Windsong Lyre**, **Floral Zither**, **Vintage Lyre**, **HarmonicKey**, and more.
 
+
+
+
+
+
+https://github.com/user-attachments/assets/8869107c-1057-4b79-8d56-09355124b607
+
+
+
+
 <p align="center">
   <img src="assets/Auto_instrument_player.gif" alt="Genshin Auto Lyre and MIDI Player Demo" width="1000"/>
 </p>
